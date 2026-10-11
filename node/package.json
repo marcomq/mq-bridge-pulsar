@@ -37,7 +37,7 @@
     "node": ">=18"
   },
   "peerDependencies": {
-    "mq-bridge": ">=0.4.5 <0.5.0"
+    "mq-bridge": ">=0.4.5 <2"
   },
   "devDependencies": {
     "mq-bridge": "0.4.5"
