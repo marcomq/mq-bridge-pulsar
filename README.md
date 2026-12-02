@@ -93,8 +93,12 @@ forwarded by any mq-bridge publisher:
 | `partition_key` | none | Name of a metadata field whose value becomes the message key, which picks the partition and the `key_shared` consumer. `mqb.src.pulsar_key` keeps the key of a Pulsar input. |
 
 Publishers enqueue the complete batch, flush Pulsar's producer batch once, and
-then await all receipts concurrently. Only the messages whose send failed are
-returned for retry. A batch can hold several keys, so a `key_shared` consumer
+then await all receipts concurrently. When individual sends or their receipts
+fail, only those messages are returned for retry. If the flush itself fails,
+the whole batch is reported as failed before any receipt is examined, so
+messages Pulsar already accepted in an earlier automatic flush (on reaching
+`batch_size` or `batch_byte_size`) are retried too and may be published twice.
+A batch can hold several keys, so a `key_shared` consumer
 downstream needs `batch_size: 1` on the producer to keep per-key order.
 
 ## Example

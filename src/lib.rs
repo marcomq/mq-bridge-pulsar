@@ -25,7 +25,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use mq_bridge::traits::{CustomEndpointFactory, MessageConsumer, MessagePublisher};
 use pulsar::{Authentication, OperationRetryOptions, Pulsar, TokioExecutor};
-use tokio::sync::OnceCell;
+use tokio::{runtime, sync::OnceCell};
 
 use config::ConnectionKey;
 pub use config::{
@@ -62,6 +62,9 @@ const OPERATION_RETRIES: u32 = 6;
 
 pub(crate) type Client = Pulsar<TokioExecutor>;
 type ClientCell = Arc<OnceCell<Shared>>;
+/// A client's connection tasks run on the runtime that built it, so a client
+/// is only shared with endpoints on that same runtime.
+type CacheKey = (ConnectionKey, runtime::Id);
 
 /// A client is only usable while the runtime running its connection tasks is.
 struct Shared {
@@ -90,8 +93,7 @@ fn watch_runtime() -> Arc<AtomicBool> {
 
 /// One client per broker and credentials, so the endpoints of every route share
 /// its connections. A failed connect leaves the cell empty for the next attempt.
-static CLIENTS: LazyLock<Mutex<HashMap<ConnectionKey, ClientCell>>> =
-    LazyLock::new(Default::default);
+static CLIENTS: LazyLock<Mutex<HashMap<CacheKey, ClientCell>>> = LazyLock::new(Default::default);
 
 /// Runs `setup` on the shared client. A cached client can be dead, e.g. after
 /// a broker outage, so one whose setup fails is dropped: the route's next
@@ -103,29 +105,27 @@ pub(crate) async fn with_client<T, Fut>(
 where
     Fut: Future<Output = anyhow::Result<T>>,
 {
-    let key = config.connection_key();
+    let key = (config.connection_key(), runtime::Handle::current().id());
     let cell = shared_cell(&key);
-    let result = setup(connect(&key, &cell).await?).await;
+    let result = setup(connect(&key.0, &cell).await?).await;
     if result.is_err() {
         evict(&key, &cell);
     }
     result
 }
 
-fn shared_cell(key: &ConnectionKey) -> ClientCell {
+/// Also drops the clients of runtimes that have shut down, whose ids never recur.
+fn shared_cell(key: &CacheKey) -> ClientCell {
     let mut clients = CLIENTS.lock().unwrap_or_else(PoisonError::into_inner);
-    let cell = clients.entry(key.clone()).or_default();
-    if cell
-        .get()
-        .is_some_and(|shared| !shared.runtime_alive.load(Ordering::Acquire))
-    {
-        *cell = ClientCell::default();
-    }
-    Arc::clone(cell)
+    clients.retain(|_, cell| {
+        cell.get()
+            .is_none_or(|shared| shared.runtime_alive.load(Ordering::Acquire))
+    });
+    Arc::clone(clients.entry(key.clone()).or_default())
 }
 
 /// Leaves a client another endpoint has already replaced in place.
-fn evict(key: &ConnectionKey, cell: &ClientCell) {
+fn evict(key: &CacheKey, cell: &ClientCell) {
     let mut clients = CLIENTS.lock().unwrap_or_else(PoisonError::into_inner);
     if clients
         .get(key)
@@ -162,9 +162,10 @@ async fn build_client(key: &ConnectionKey) -> anyhow::Result<Client> {
     }
     if let Some(tls) = &key.tls {
         if let Some(file) = &tls.certificate_chain_file {
-            builder = builder
-                .with_certificate_chain_file(file)
+            let chain = tokio::fs::read(file)
+                .await
                 .with_context(|| format!("failed to read Pulsar certificate chain {file}"))?;
+            builder = builder.with_certificate_chain(chain);
         }
         builder = builder
             .with_allow_insecure_connection(tls.allow_insecure_connection)

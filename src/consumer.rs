@@ -1,4 +1,4 @@
-use std::any::Any;
+use std::{any::Any, collections::HashMap};
 
 use anyhow::{anyhow, Context};
 use async_trait::async_trait;
@@ -26,8 +26,23 @@ use crate::{
 };
 
 type Delivery = Result<Message<Vec<u8>>, PulsarError>;
-/// A message's topic, id, and whether it is negatively acknowledged.
-type Settlement = (String, MessageIdData, bool);
+
+/// A message's disposition, with what Pulsar needs to apply it.
+struct Settlement {
+    topic: String,
+    id: MessageIdData,
+    batch_size: Option<i32>,
+    nack: bool,
+}
+
+/// A batched entry: topic, ledger, entry and partition.
+type EntryKey = (String, u64, u64, i32);
+
+/// Which of a batched entry's messages are settled, and whether any was nacked.
+struct PendingEntry {
+    settled: Vec<bool>,
+    nack: bool,
+}
 
 /// Messages taken off the Pulsar consumer ahead of `receive_batch`.
 const DELIVERY_BUFFER: usize = 256;
@@ -171,12 +186,13 @@ async fn drive(
 ) {
     let mut deliveries = Some(deliveries);
     let mut permit = None;
+    let mut entries = HashMap::new();
     loop {
         tokio::select! {
             biased;
             command = commands.recv() => match command {
                 Some(Command::Commit(settlements, reply)) => {
-                    let _ = reply.send(settle(&mut consumer, settlements).await);
+                    let _ = reply.send(settle(&mut consumer, &mut entries, settlements).await);
                 }
                 Some(Command::Close(reply)) => {
                     let _ = reply.send(consumer.close().await);
@@ -209,18 +225,61 @@ async fn reserve(
     deliveries?.reserve_owned().await.ok()
 }
 
+/// Applies every settlement, even after one fails, and reports the first error.
 async fn settle(
     consumer: &mut Consumer<Vec<u8>, TokioExecutor>,
+    entries: &mut HashMap<EntryKey, PendingEntry>,
     settlements: Vec<Settlement>,
 ) -> Result<(), PulsarError> {
-    for (topic, id, nack) in settlements {
-        if nack {
-            consumer.nack_with_id(&topic, id).await?;
+    let mut result: Result<(), PulsarError> = Ok(());
+    for settlement in settlements {
+        let Some((topic, id, nack)) = resolve(entries, settlement) else {
+            continue;
+        };
+        let outcome = if nack {
+            consumer.nack_with_id(&topic, id).await
         } else {
-            consumer.ack_with_id(&topic, id).await?;
+            consumer.ack_with_id(&topic, id).await
+        };
+        if let (Err(error), Ok(())) = (outcome, &result) {
+            result = Err(error.into());
         }
     }
-    Ok(())
+    result
+}
+
+/// Pulsar acknowledges a batched entry as a whole, so its messages are held
+/// until all are settled, possibly across commits; a single nack among them
+/// redelivers the entire entry instead of acknowledging it.
+fn resolve(
+    entries: &mut HashMap<EntryKey, PendingEntry>,
+    Settlement {
+        topic,
+        id,
+        batch_size,
+        nack,
+    }: Settlement,
+) -> Option<(String, MessageIdData, bool)> {
+    let batched = id
+        .batch_index
+        .and_then(|index| usize::try_from(index).ok())
+        .zip(batch_size.and_then(|size| usize::try_from(size).ok()))
+        .filter(|&(index, size)| size > 1 && index < size);
+    let Some((index, size)) = batched else {
+        return Some((topic, id, nack));
+    };
+    let key = (topic, id.ledger_id, id.entry_id, id.partition.unwrap_or(-1));
+    let entry = entries.entry(key.clone()).or_insert_with(|| PendingEntry {
+        settled: vec![false; size],
+        nack: false,
+    });
+    entry.settled[index] = true;
+    entry.nack |= nack;
+    if !entry.settled.iter().all(|&settled| settled) {
+        return None;
+    }
+    let entry = entries.remove(&key)?;
+    Some((key.0, id, entry.nack))
 }
 
 #[async_trait]
@@ -280,9 +339,10 @@ impl MessageConsumer for PulsarConsumer {
         let mut messages = Vec::with_capacity(received.len());
         let mut acknowledgements = Vec::with_capacity(received.len());
         for message in received {
+            let batch_size = message.message_id.batch_size;
             let (canonical, topic, id) = into_canonical(message);
             messages.push(canonical);
-            acknowledgements.push((topic, id));
+            acknowledgements.push((topic, id, batch_size));
         }
 
         let commands = self.commands.clone();
@@ -291,8 +351,11 @@ impl MessageConsumer for PulsarConsumer {
                 let settlements = acknowledgements
                     .into_iter()
                     .zip(dispositions)
-                    .map(|((topic, id), disposition)| {
-                        (topic, id, matches!(disposition, MessageDisposition::Nack))
+                    .map(|((topic, id, batch_size), disposition)| Settlement {
+                        topic,
+                        id,
+                        batch_size,
+                        nack: matches!(disposition, MessageDisposition::Nack),
                     })
                     .collect();
                 let (reply, committed) = oneshot::channel();
@@ -467,6 +530,50 @@ mod tests {
             first,
             into_canonical(message_with(id(None), vec![])).0.message_id
         );
+    }
+
+    fn settlement(batch_index: i32, nack: bool) -> Settlement {
+        Settlement {
+            topic: "topic".into(),
+            id: MessageIdData {
+                ledger_id: 7,
+                entry_id: 3,
+                batch_index: Some(batch_index),
+                ..Default::default()
+            },
+            batch_size: Some(3),
+            nack,
+        }
+    }
+
+    #[test]
+    fn a_batched_entry_with_a_nack_is_redelivered_not_acknowledged() {
+        let mut entries = HashMap::new();
+
+        assert!(resolve(&mut entries, settlement(0, false)).is_none());
+        assert!(resolve(&mut entries, settlement(2, true)).is_none());
+        let (_, _, nack) = resolve(&mut entries, settlement(1, false)).expect("entry complete");
+
+        assert!(nack);
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn a_fully_acknowledged_entry_and_an_unbatched_message_are_acknowledged() {
+        let mut entries = HashMap::new();
+        for index in 0..2 {
+            assert!(resolve(&mut entries, settlement(index, false)).is_none());
+        }
+        assert!(matches!(
+            resolve(&mut entries, settlement(2, false)),
+            Some((_, _, false))
+        ));
+
+        let single = Settlement {
+            batch_size: None,
+            ..settlement(0, true)
+        };
+        assert!(matches!(resolve(&mut entries, single), Some((_, _, true))));
     }
 
     #[test]
