@@ -12,14 +12,25 @@ mod config;
 mod consumer;
 mod publisher;
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex, PoisonError,
+    },
+};
 
 use anyhow::Context;
 use async_trait::async_trait;
 use mq_bridge::traits::{CustomEndpointFactory, MessageConsumer, MessagePublisher};
-use pulsar::{Pulsar, TokioExecutor};
+use pulsar::{Authentication, OperationRetryOptions, Pulsar, TokioExecutor};
+use tokio::sync::OnceCell;
 
-pub use config::{InitialPosition, PulsarConfig};
+use config::ConnectionKey;
+pub use config::{
+    Auth, Compression, DeadLetter, InitialPosition, PulsarConfig, Secret, SubscriptionType, Tls,
+};
 
 #[derive(Debug, Default)]
 pub struct PulsarFactory;
@@ -40,11 +51,129 @@ pub fn register() -> anyhow::Result<()> {
     mq_bridge::extensions::register_endpoint_factory("pulsar", Arc::new(PulsarFactory))
 }
 
-async fn connect(url: &str) -> anyhow::Result<Pulsar<TokioExecutor>> {
-    Pulsar::builder(url, TokioExecutor)
+/// Carries a message's `message_id` across the hop, in the form the Kafka
+/// endpoint uses, so a route through Pulsar keeps it.
+const MESSAGE_ID_PROPERTY: &str = "mq_bridge.message_id";
+
+/// Pulsar retries a busy subscription or an unready broker forever by default,
+/// so a second consumer on an exclusive subscription would hang instead of
+/// failing. Bounded, the route reports the error and reconnects with backoff.
+const OPERATION_RETRIES: u32 = 6;
+
+pub(crate) type Client = Pulsar<TokioExecutor>;
+type ClientCell = Arc<OnceCell<Shared>>;
+
+/// A client is only usable while the runtime running its connection tasks is.
+struct Shared {
+    client: Client,
+    runtime_alive: Arc<AtomicBool>,
+}
+
+/// Held by a task that never ends, so it drops when its runtime shuts down.
+struct RuntimeGuard(Arc<AtomicBool>);
+
+impl Drop for RuntimeGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn watch_runtime() -> Arc<AtomicBool> {
+    let alive = Arc::new(AtomicBool::new(true));
+    let guard = RuntimeGuard(Arc::clone(&alive));
+    tokio::spawn(async move {
+        let _guard = guard;
+        std::future::pending::<()>().await
+    });
+    alive
+}
+
+/// One client per broker and credentials, so the endpoints of every route share
+/// its connections. A failed connect leaves the cell empty for the next attempt.
+static CLIENTS: LazyLock<Mutex<HashMap<ConnectionKey, ClientCell>>> =
+    LazyLock::new(Default::default);
+
+/// Runs `setup` on the shared client. A cached client can be dead, e.g. after
+/// a broker outage, so one whose setup fails is dropped: the route's next
+/// reconnect gets a fresh one.
+pub(crate) async fn with_client<T, Fut>(
+    config: &PulsarConfig,
+    setup: impl FnOnce(Client) -> Fut,
+) -> anyhow::Result<T>
+where
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    let key = config.connection_key();
+    let cell = shared_cell(&key);
+    let result = setup(connect(&key, &cell).await?).await;
+    if result.is_err() {
+        evict(&key, &cell);
+    }
+    result
+}
+
+fn shared_cell(key: &ConnectionKey) -> ClientCell {
+    let mut clients = CLIENTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let cell = clients.entry(key.clone()).or_default();
+    if cell
+        .get()
+        .is_some_and(|shared| !shared.runtime_alive.load(Ordering::Acquire))
+    {
+        *cell = ClientCell::default();
+    }
+    Arc::clone(cell)
+}
+
+/// Leaves a client another endpoint has already replaced in place.
+fn evict(key: &ConnectionKey, cell: &ClientCell) {
+    let mut clients = CLIENTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if clients
+        .get(key)
+        .is_some_and(|cached| Arc::ptr_eq(cached, cell))
+    {
+        clients.remove(key);
+    }
+}
+
+async fn connect(key: &ConnectionKey, cell: &ClientCell) -> anyhow::Result<Client> {
+    let shared = cell
+        .get_or_try_init(|| async {
+            anyhow::Ok(Shared {
+                client: build_client(key).await?,
+                runtime_alive: watch_runtime(),
+            })
+        })
+        .await?;
+    Ok(shared.client.clone())
+}
+
+async fn build_client(key: &ConnectionKey) -> anyhow::Result<Client> {
+    let mut builder = Pulsar::builder(&key.url, TokioExecutor).with_operation_retry_options(
+        OperationRetryOptions {
+            max_retries: Some(OPERATION_RETRIES),
+            ..Default::default()
+        },
+    );
+    if let Some(Auth::Token(Secret(token))) = &key.auth {
+        builder = builder.with_auth(Authentication {
+            name: "token".into(),
+            data: token.clone().into_bytes(),
+        });
+    }
+    if let Some(tls) = &key.tls {
+        if let Some(file) = &tls.certificate_chain_file {
+            builder = builder
+                .with_certificate_chain_file(file)
+                .with_context(|| format!("failed to read Pulsar certificate chain {file}"))?;
+        }
+        builder = builder
+            .with_allow_insecure_connection(tls.allow_insecure_connection)
+            .with_tls_hostname_verification_enabled(tls.hostname_verification.unwrap_or(true));
+    }
+    builder
         .build()
         .await
-        .with_context(|| format!("failed to connect to Pulsar at {url}"))
+        .with_context(|| format!("failed to connect to Pulsar at {}", key.url))
 }
 
 #[async_trait]

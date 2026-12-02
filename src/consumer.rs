@@ -1,7 +1,8 @@
-use std::{any::Any, sync::Arc};
+use std::any::Any;
 
-use anyhow::Context;
+use anyhow::{anyhow, Context};
 use async_trait::async_trait;
+use futures::StreamExt;
 use mq_bridge::{
     errors::{ConsumerError as BridgeConsumerError, InvalidConfig},
     support::stream_batch,
@@ -9,33 +10,103 @@ use mq_bridge::{
     CanonicalMessage, ReceivedBatch,
 };
 use pulsar::{
-    consumer::{Consumer, ConsumerOptions, InitialPosition as PulsarInitialPosition},
+    consumer::{
+        Consumer, ConsumerOptions, DeadLetterPolicy, InitialPosition as PulsarInitialPosition,
+        Message,
+    },
     error::Error as PulsarError,
-    SubType, TokioExecutor,
+    proto::MessageIdData,
+    Payload, SubType, TokioExecutor,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    config::{self, InitialPosition},
-    connect,
+    config::{self, InitialPosition, PulsarConfig, SubscriptionType},
+    with_client, Client, MESSAGE_ID_PROPERTY,
 };
 
-type SharedConsumer = Arc<Mutex<Consumer<Vec<u8>, TokioExecutor>>>;
+type Delivery = Result<Message<Vec<u8>>, PulsarError>;
+/// A message's topic, id, and whether it is negatively acknowledged.
+type Settlement = (String, MessageIdData, bool);
 
+/// Messages taken off the Pulsar consumer ahead of `receive_batch`.
+const DELIVERY_BUFFER: usize = 256;
+
+/// Facts about the read itself. Every mq-bridge publisher strips the `mqb.src.`
+/// prefix, so these describe one hop and are not forwarded as properties.
+const TOPIC_KEY: &str = "mqb.src.pulsar_topic";
+const MESSAGE_ID_KEY: &str = "mqb.src.pulsar_message_id";
+const PUBLISH_TIME_KEY: &str = "mqb.src.pulsar_publish_time";
+const EVENT_TIME_KEY: &str = "mqb.src.pulsar_event_time";
+const KEY_KEY: &str = "mqb.src.pulsar_key";
+
+enum Command {
+    Commit(Vec<Settlement>, oneshot::Sender<Result<(), PulsarError>>),
+    Close(oneshot::Sender<Result<(), PulsarError>>),
+}
+
+/// Pulsar needs `&mut Consumer` both to receive and to acknowledge, so one task
+/// owns it ([`drive`]): a commit never waits behind a receive that is waiting
+/// for the next message.
 struct PulsarConsumer {
-    inner: SharedConsumer,
+    deliveries: mpsc::Receiver<Delivery>,
+    commands: mpsc::UnboundedSender<Command>,
     exit_on_empty: bool,
     /// A stream error that ended the last batch early, reported on the next receive.
     pending_error: Option<PulsarError>,
 }
 
-fn from_pulsar_message(
-    payload: Vec<u8>,
-    properties: impl IntoIterator<Item = (String, String)>,
-) -> CanonicalMessage {
-    let mut message = CanonicalMessage::from(payload);
-    message.metadata.extend(properties);
-    message
+/// Splits a Pulsar message into what the route sees and what its commit needs.
+fn into_canonical(message: Message<Vec<u8>>) -> (CanonicalMessage, String, MessageIdData) {
+    let Message {
+        topic,
+        payload: Payload { metadata, data },
+        message_id,
+        ..
+    } = message;
+    let id = message_id.id;
+    let mut properties = metadata.properties;
+    let published_id = properties
+        .iter()
+        .position(|property| property.key == MESSAGE_ID_PROPERTY)
+        .map(|index| properties.swap_remove(index))
+        .and_then(|property| u128::from_str_radix(&property.value, 16).ok());
+    let mut canonical =
+        CanonicalMessage::new(data, Some(published_id.unwrap_or_else(|| stable_id(&id))));
+    canonical.extend_metadata(
+        properties
+            .into_iter()
+            .map(|property| (property.key, property.value)),
+    );
+    canonical.set_metadata(TOPIC_KEY, topic.as_str());
+    canonical.set_metadata(
+        MESSAGE_ID_KEY,
+        format!(
+            "{}:{}:{}:{}",
+            id.ledger_id,
+            id.entry_id,
+            id.partition.unwrap_or(-1),
+            id.batch_index.unwrap_or(-1)
+        ),
+    );
+    canonical.set_metadata(PUBLISH_TIME_KEY, metadata.publish_time.to_string());
+    if let Some(event_time) = metadata.event_time {
+        canonical.set_metadata(EVENT_TIME_KEY, event_time.to_string());
+    }
+    if let Some(key) = metadata.partition_key {
+        canonical.set_metadata(KEY_KEY, key);
+    }
+    (canonical, topic, id)
+}
+
+/// For a message no mq-bridge publisher wrote: unique within a cluster, as
+/// ledger ids are, and the same when the message is delivered again.
+fn stable_id(id: &MessageIdData) -> u128 {
+    let entry = u128::from(id.entry_id & 0xFFFF_FFFF_FFFF);
+    let batch = id
+        .batch_index
+        .map_or(0, |index| u128::from((index + 1) as u16));
+    (u128::from(id.ledger_id) << 64) | (entry << 16) | batch
 }
 
 pub(crate) async fn create(
@@ -44,25 +115,112 @@ pub(crate) async fn create(
 ) -> anyhow::Result<Box<dyn MessageConsumer>> {
     let (config, topic, subscription) =
         config::resolve(route_name, value).map_err(InvalidConfig)?;
-    let client = connect(&config.url).await?;
-    let consumer = client
-        .consumer()
-        .with_topic(topic)
-        .with_consumer_name(format!("mq-bridge-{route_name}"))
-        .with_subscription_type(SubType::Shared)
-        .with_subscription(subscription)
-        .with_options(
-            ConsumerOptions::default()
-                .with_initial_position(initial_position(config.initial_position)),
-        )
-        .build::<Vec<u8>>()
-        .await
-        .context("failed to create Pulsar consumer")?;
+    let consumer = with_client(&config, |client| {
+        subscribe(client, route_name, &config, &topic, &subscription)
+    })
+    .await?;
+    let (delivery_sender, deliveries) = mpsc::channel(DELIVERY_BUFFER);
+    let (commands, command_receiver) = mpsc::unbounded_channel();
+    tokio::spawn(drive(consumer, delivery_sender, command_receiver));
     Ok(Box::new(PulsarConsumer {
-        inner: Arc::new(Mutex::new(consumer)),
+        deliveries,
+        commands,
         exit_on_empty: false,
         pending_error: None,
     }))
+}
+
+async fn subscribe(
+    client: Client,
+    route_name: &str,
+    config: &PulsarConfig,
+    topic: &str,
+    subscription: &str,
+) -> anyhow::Result<Consumer<Vec<u8>, TokioExecutor>> {
+    let mut options =
+        ConsumerOptions::default().with_initial_position(initial_position(config.initial_position));
+    if let Some(size) = config.receiver_queue_size {
+        options = options.with_receiver_queue_size(size);
+    }
+    let mut builder = client
+        .consumer()
+        .with_topic(topic)
+        .with_consumer_name(format!("mq-bridge-{route_name}"))
+        .with_subscription_type(subscription_type(config.subscription_type))
+        .with_subscription(subscription)
+        .with_options(options);
+    if let Some(dead_letter) = &config.dead_letter {
+        builder = builder.with_dead_letter_policy(DeadLetterPolicy {
+            max_redeliver_count: dead_letter.max_redeliver_count,
+            dead_letter_topic: dead_letter.topic.clone(),
+        });
+    }
+    builder
+        .build::<Vec<u8>>()
+        .await
+        .context("failed to create Pulsar consumer")
+}
+
+/// Serves commands first, then forwards messages while `deliveries` has room.
+/// Runs until the consumer is closed or every command sender is gone, so a
+/// commit still outstanding after the endpoint is dropped is applied.
+async fn drive(
+    mut consumer: Consumer<Vec<u8>, TokioExecutor>,
+    deliveries: mpsc::Sender<Delivery>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+) {
+    let mut deliveries = Some(deliveries);
+    let mut permit = None;
+    loop {
+        tokio::select! {
+            biased;
+            command = commands.recv() => match command {
+                Some(Command::Commit(settlements, reply)) => {
+                    let _ = reply.send(settle(&mut consumer, settlements).await);
+                }
+                Some(Command::Close(reply)) => {
+                    let _ = reply.send(consumer.close().await);
+                    return;
+                }
+                None => return,
+            },
+            reserved = reserve(deliveries.clone()), if permit.is_none() && deliveries.is_some() => {
+                match reserved {
+                    Some(reserved) => permit = Some(reserved),
+                    None => deliveries = None,
+                }
+            }
+            next = consumer.next(), if permit.is_some() => {
+                let permit = permit.take().expect("the branch requires a permit");
+                match next {
+                    Some(delivery) => {
+                        permit.send(delivery);
+                    }
+                    None => deliveries = None,
+                }
+            }
+        }
+    }
+}
+
+async fn reserve(
+    deliveries: Option<mpsc::Sender<Delivery>>,
+) -> Option<mpsc::OwnedPermit<Delivery>> {
+    deliveries?.reserve_owned().await.ok()
+}
+
+async fn settle(
+    consumer: &mut Consumer<Vec<u8>, TokioExecutor>,
+    settlements: Vec<Settlement>,
+) -> Result<(), PulsarError> {
+    for (topic, id, nack) in settlements {
+        if nack {
+            consumer.nack_with_id(&topic, id).await?;
+        } else {
+            consumer.ack_with_id(&topic, id).await?;
+        }
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -79,12 +237,14 @@ impl MessageConsumer for PulsarConsumer {
     /// so both route shutdown and an explicit `close()` release the subscription.
     fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
         Some(Box::pin(async move {
-            self.inner
-                .lock()
-                .await
-                .close()
-                .await
-                .context("failed to close Pulsar consumer")
+            let (reply, closed) = oneshot::channel();
+            if self.commands.send(Command::Close(reply)).is_err() {
+                return Ok(());
+            }
+            match closed.await {
+                Ok(result) => result.context("failed to close Pulsar consumer"),
+                Err(_) => Ok(()),
+            }
         }))
     }
 
@@ -99,23 +259,20 @@ impl MessageConsumer for PulsarConsumer {
             return Err(consumer_error(error));
         }
 
-        let mut consumer = self.inner.lock().await;
-        let received = match stream_batch::next_batch(
-            &mut *consumer,
-            max_messages,
-            self.exit_on_empty,
-        )
-        .await
-        {
-            Ok(Some(received)) => received,
-            Ok(None) => return Err(BridgeConsumerError::EndOfStream),
-            Err(partial) if partial.items.is_empty() => return Err(consumer_error(partial.error)),
-            Err(partial) => {
-                self.pending_error = Some(partial.error);
-                partial.items
-            }
-        };
-        drop(consumer);
+        let mut deliveries = futures::stream::poll_fn(|cx| self.deliveries.poll_recv(cx));
+        let received =
+            match stream_batch::next_batch(&mut deliveries, max_messages, self.exit_on_empty).await
+            {
+                Ok(Some(received)) => received,
+                Ok(None) => return Err(BridgeConsumerError::EndOfStream),
+                Err(partial) if partial.items.is_empty() => {
+                    return Err(consumer_error(partial.error))
+                }
+                Err(partial) => {
+                    self.pending_error = Some(partial.error);
+                    partial.items
+                }
+            };
         if received.is_empty() {
             return Ok(ReceivedBatch::empty());
         }
@@ -123,28 +280,29 @@ impl MessageConsumer for PulsarConsumer {
         let mut messages = Vec::with_capacity(received.len());
         let mut acknowledgements = Vec::with_capacity(received.len());
         for message in received {
-            acknowledgements.push((message.topic.clone(), message.message_id().clone()));
-            let properties = message
-                .metadata()
-                .properties
-                .iter()
-                .map(|property| (property.key.clone(), property.value.clone()))
-                .collect::<Vec<_>>();
-            messages.push(from_pulsar_message(message.payload.data, properties));
+            let (canonical, topic, id) = into_canonical(message);
+            messages.push(canonical);
+            acknowledgements.push((topic, id));
         }
 
-        let shared = Arc::clone(&self.inner);
+        let commands = self.commands.clone();
         let commit: BatchCommitFunc = Box::new(move |dispositions| {
             Box::pin(async move {
-                let mut consumer = shared.lock().await;
-                for ((topic, id), disposition) in acknowledgements.into_iter().zip(dispositions) {
-                    let result = match disposition {
-                        MessageDisposition::Nack => consumer.nack_with_id(&topic, id).await,
-                        _ => consumer.ack_with_id(&topic, id).await,
-                    };
-                    result.context("failed to commit Pulsar message disposition")?;
-                }
-                Ok(())
+                let settlements = acknowledgements
+                    .into_iter()
+                    .zip(dispositions)
+                    .map(|((topic, id), disposition)| {
+                        (topic, id, matches!(disposition, MessageDisposition::Nack))
+                    })
+                    .collect();
+                let (reply, committed) = oneshot::channel();
+                commands
+                    .send(Command::Commit(settlements, reply))
+                    .map_err(|_| anyhow!("Pulsar consumer is closed"))?;
+                committed
+                    .await
+                    .context("Pulsar consumer stopped before committing")?
+                    .context("failed to commit Pulsar message disposition")
             })
         });
         Ok(ReceivedBatch { messages, commit })
@@ -161,6 +319,15 @@ fn initial_position(position: InitialPosition) -> PulsarInitialPosition {
     match position {
         InitialPosition::Latest => PulsarInitialPosition::Latest,
         InitialPosition::Earliest => PulsarInitialPosition::Earliest,
+    }
+}
+
+fn subscription_type(kind: SubscriptionType) -> SubType {
+    match kind {
+        SubscriptionType::Exclusive => SubType::Exclusive,
+        SubscriptionType::Shared => SubType::Shared,
+        SubscriptionType::Failover => SubType::Failover,
+        SubscriptionType::KeyShared => SubType::KeyShared,
     }
 }
 
@@ -185,16 +352,137 @@ mod tests {
     }
 
     #[test]
-    fn pulsar_properties_become_canonical_metadata() {
-        let message = from_pulsar_message(
-            b"payload".to_vec(),
-            [("source".to_owned(), "test".to_owned())],
+    fn pulsar_properties_and_read_facts_become_canonical_metadata() {
+        let id = MessageIdData {
+            ledger_id: 7,
+            entry_id: 3,
+            batch_index: Some(1),
+            ..Default::default()
+        };
+        let metadata = pulsar::message::Metadata {
+            properties: vec![pulsar::proto::KeyValue {
+                key: "source".into(),
+                value: "test".into(),
+            }],
+            publish_time: 1_700_000_000_000,
+            event_time: Some(1_600_000_000_000),
+            partition_key: Some("order-42".into()),
+            ..Default::default()
+        };
+        let message = Message::new(
+            "persistent://public/default/orders",
+            pulsar::consumer::data::MessageData {
+                id: id.clone(),
+                batch_size: None,
+            },
+            Payload {
+                metadata,
+                data: b"payload".to_vec(),
+            },
         );
 
-        assert_eq!(message.get_payload_str(), "payload");
+        let (canonical, topic, acknowledged) = into_canonical(message);
+
+        assert_eq!(canonical.get_payload_str(), "payload");
+        assert_eq!(canonical.get_metadata("source"), Some("test"));
         assert_eq!(
-            message.metadata.get("source").map(String::as_str),
-            Some("test")
+            canonical.get_metadata(TOPIC_KEY),
+            Some("persistent://public/default/orders")
+        );
+        assert_eq!(canonical.get_metadata(MESSAGE_ID_KEY), Some("7:3:-1:1"));
+        assert_eq!(
+            canonical.get_metadata(PUBLISH_TIME_KEY),
+            Some("1700000000000")
+        );
+        assert_eq!(
+            canonical.get_metadata(EVENT_TIME_KEY),
+            Some("1600000000000")
+        );
+        assert_eq!(canonical.get_metadata(KEY_KEY), Some("order-42"));
+        assert_eq!(topic, "persistent://public/default/orders");
+        assert_eq!(acknowledged, id);
+    }
+
+    fn message_with(
+        id: MessageIdData,
+        properties: Vec<pulsar::proto::KeyValue>,
+    ) -> Message<Vec<u8>> {
+        Message::new(
+            "topic",
+            pulsar::consumer::data::MessageData {
+                id,
+                batch_size: None,
+            },
+            Payload {
+                metadata: pulsar::message::Metadata {
+                    properties,
+                    ..Default::default()
+                },
+                data: b"payload".to_vec(),
+            },
+        )
+    }
+
+    #[test]
+    fn the_message_id_a_publisher_carried_is_restored() {
+        let message = message_with(
+            MessageIdData::default(),
+            vec![pulsar::proto::KeyValue {
+                key: MESSAGE_ID_PROPERTY.into(),
+                value: format!("{:032x}", 0xabc_u128),
+            }],
+        );
+
+        let (canonical, _, _) = into_canonical(message);
+
+        assert_eq!(canonical.message_id, 0xabc);
+        assert_eq!(canonical.get_metadata(MESSAGE_ID_PROPERTY), None);
+    }
+
+    #[test]
+    fn a_foreign_message_gets_an_id_that_survives_redelivery() {
+        let id = |batch_index| MessageIdData {
+            ledger_id: 7,
+            entry_id: 3,
+            batch_index,
+            ..Default::default()
+        };
+        let first = into_canonical(message_with(id(Some(0)), vec![]))
+            .0
+            .message_id;
+
+        assert_eq!(
+            first,
+            into_canonical(message_with(id(Some(0)), vec![]))
+                .0
+                .message_id
+        );
+        assert_ne!(
+            first,
+            into_canonical(message_with(id(Some(1)), vec![]))
+                .0
+                .message_id
+        );
+        assert_ne!(
+            first,
+            into_canonical(message_with(id(None), vec![])).0.message_id
+        );
+    }
+
+    #[test]
+    fn every_subscription_type_maps_to_pulsar() {
+        assert_eq!(
+            subscription_type(SubscriptionType::Exclusive),
+            SubType::Exclusive
+        );
+        assert_eq!(subscription_type(SubscriptionType::Shared), SubType::Shared);
+        assert_eq!(
+            subscription_type(SubscriptionType::Failover),
+            SubType::Failover
+        );
+        assert_eq!(
+            subscription_type(SubscriptionType::KeyShared),
+            SubType::KeyShared
         );
     }
 }
