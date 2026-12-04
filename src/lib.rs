@@ -194,6 +194,10 @@ impl CustomEndpointFactory for PulsarFactory {
     ) -> anyhow::Result<Box<dyn MessagePublisher>> {
         publisher::create(route_name, value).await
     }
+
+    fn config_schema(&self) -> Option<serde_json::Value> {
+        Some(config::schema())
+    }
 }
 
 #[cfg(test)]

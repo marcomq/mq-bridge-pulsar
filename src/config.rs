@@ -125,6 +125,55 @@ pub struct PulsarConfig {
     pub partition_key: Option<String>,
 }
 
+/// The JSON Schema of [`PulsarConfig`], so a host can render a form for it and read it from
+/// a `pulsar://host:6650/topic` URI with the right types.
+pub(crate) fn schema() -> serde_json::Value {
+    let string =
+        |description: &str| serde_json::json!({"type": "string", "description": description});
+    let integer = |description: &str| serde_json::json!({"type": "integer", "minimum": 1, "description": description});
+    let one_of = |values: &[&str], description: &str| serde_json::json!({"type": "string", "enum": values, "description": description});
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["url"],
+        "properties": {
+            "url": {"type": "string", "x-mqb-uri": "origin",
+                "description": "Broker URL, `pulsar://` or `pulsar+ssl://`."},
+            "topic": {"type": "string", "x-mqb-uri": "path",
+                "description": "Defaults to the route name."},
+            "subscription": string("Input only. Defaults to `mq-bridge-<route>`."),
+            "auth": {
+                "type": "object", "additionalProperties": false, "required": ["token"],
+                "properties": {"token": {"type": "string", "writeOnly": true,
+                    "description": "A JWT, as issued by `pulsar tokens create`."}}
+            },
+            "tls": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "certificate_chain_file": string("PEM file with the chain that signs the broker's certificate."),
+                    "allow_insecure_connection": {"type": "boolean", "default": false},
+                    "hostname_verification": {"type": "boolean", "default": true}
+                }
+            },
+            "initial_position": one_of(&["latest", "earliest"], "Input only. `earliest` reads an existing backlog."),
+            "subscription_type": one_of(&["exclusive", "shared", "failover", "key_shared"], "Input only. Defaults to `shared`."),
+            "receiver_queue_size": integer("Input only: messages Pulsar delivers ahead of acknowledgement."),
+            "dead_letter": {
+                "type": "object", "additionalProperties": false,
+                "required": ["topic", "max_redeliver_count"],
+                "properties": {
+                    "topic": {"type": "string"},
+                    "max_redeliver_count": {"type": "integer", "minimum": 1}
+                }
+            },
+            "compression": one_of(&["lz4", "zlib", "zstd", "snappy"], "Output only."),
+            "batch_size": integer("Output only: messages per batch, 1000 by default; `1` disables batching."),
+            "batch_byte_size": integer("Output only: a batch is sent once it reaches this many bytes."),
+            "partition_key": string("Output only: metadata field whose value becomes the message key.")
+        }
+    })
+}
+
 /// What a client connection depends on; endpoints that agree on it share one.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ConnectionKey {
@@ -194,6 +243,48 @@ pub(crate) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_schema_names_every_field_the_config_accepts() {
+        let schema = schema();
+        let full = serde_json::json!({
+            "url": "pulsar://localhost:6650", "topic": "t", "subscription": "s",
+            "auth": {"token": "jwt"},
+            "tls": {"certificate_chain_file": "ca.pem", "allow_insecure_connection": false,
+                "hostname_verification": true},
+            "initial_position": "earliest", "subscription_type": "key_shared",
+            "receiver_queue_size": 10,
+            "dead_letter": {"topic": "dlq", "max_redeliver_count": 3},
+            "compression": "zstd", "batch_size": 10, "batch_byte_size": 1024,
+            "partition_key": "k"
+        });
+        let names = |value: &serde_json::Value| {
+            let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(names(&schema["properties"]), names(&full));
+        assert!(serde_json::from_value::<PulsarConfig>(full).is_ok());
+        for (field, values) in [
+            (
+                "initial_position",
+                &schema["properties"]["initial_position"]["enum"],
+            ),
+            (
+                "subscription_type",
+                &schema["properties"]["subscription_type"]["enum"],
+            ),
+            ("compression", &schema["properties"]["compression"]["enum"]),
+        ] {
+            for value in values.as_array().unwrap() {
+                let config = serde_json::json!({"url": "pulsar://h", field: value});
+                assert!(
+                    serde_json::from_value::<PulsarConfig>(config).is_ok(),
+                    "{field}: {value}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn defaults_topic_and_subscription_from_route_name() {
